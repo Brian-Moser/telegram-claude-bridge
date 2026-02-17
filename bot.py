@@ -48,6 +48,7 @@ UNLOCK_PIN = os.environ.get("UNLOCK_PIN") or secrets.token_hex(4)
 ALLOWED_BASE_DIR = Path(os.environ.get("ALLOWED_BASE_DIR", "~")).expanduser().resolve()
 _RATE_LIMIT_MAX = 20
 _RATE_LIMIT_WINDOW = 60
+_SKIP_PERMISSIONS = "--dangerously-skip-permissions" in sys.argv
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(message)s", level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -183,13 +184,17 @@ async def _handle_permission_prompt(request_id, tool_name, tool_input, proc, cha
         desc = f"Run command:\n{tool_input.get('command', '')}"
     elif tool_name in ("Edit", "Write", "Read"):
         desc = f"{tool_name} file: {tool_input.get('file_path', '')}"
+    full_text = f"Claude wants permission:\n\n{desc}"
+    chunks = split_message(full_text)
+    for chunk in chunks[:-1]:
+        await bot.send_message(chat_id=chat_id, text=chunk)
     cb_allow, _ = _make_callback_data("perm", request_id, "allow")
     cb_deny, _ = _make_callback_data("perm", request_id, "deny")
     buttons = [[
         InlineKeyboardButton("Allow", callback_data=cb_allow),
         InlineKeyboardButton("Deny", callback_data=cb_deny),
     ]]
-    await bot.send_message(chat_id=chat_id, text=f"Claude wants permission:\n\n{desc}",
+    await bot.send_message(chat_id=chat_id, text=chunks[-1],
                            reply_markup=InlineKeyboardMarkup(buttons))
     decision = await _wait_for_button(request_id)
     if decision == "allow":
@@ -218,8 +223,11 @@ async def _get_or_start_claude() -> asyncio.subprocess.Process:
             pass
 
     cmd = [CLAUDE_CLI_PATH, "-p", "--output-format", "stream-json",
-           "--input-format", "stream-json", "--verbose",
-           "--permission-prompt-tool", "stdio"]
+           "--input-format", "stream-json", "--verbose"]
+    if _SKIP_PERMISSIONS:
+        cmd.append("--dangerously-skip-permissions")
+    else:
+        cmd.extend(["--permission-prompt-tool", "stdio"])
     log.info("Starting persistent Claude process (cwd=%s)", _working_dir)
     _claude_proc = await asyncio.create_subprocess_exec(
         *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -617,8 +625,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    async with _claude_proc_lock:
-        await _kill_claude()
+    global _claude_proc, _claude_session_id
+    # Force-kill without waiting for the lock, so /clear works even when stuck
+    proc = _claude_proc
+    if proc is not None:
+        try:
+            proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+        _claude_proc = None
+        _claude_session_id = None
     await update.message.reply_text("Session cleared (Claude process killed).")
 
 

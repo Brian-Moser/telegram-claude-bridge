@@ -56,6 +56,12 @@ source .venv/bin/activate
 python bot.py
 ```
 
+To skip permission prompts (Claude auto-approves all tool use):
+
+```bash
+python bot.py --dangerously-skip-permissions
+```
+
 Open Telegram, find your bot, and send a message.
 
 ## Commands
